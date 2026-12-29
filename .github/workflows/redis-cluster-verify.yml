@@ -1,0 +1,304 @@
+name: Verify Redis/Valkey Cluster Support
+
+on:
+  push:
+    branches: [verify/redis-cluster]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unit-tests-verbose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        run: uv python install 3.12
+
+      - name: Install workspace dependencies
+        run: uv sync --all-packages
+
+      - name: Run static checks and verbose Redis/Valkey Cluster unit tests
+        env:
+          AEGRA_CONFIG: ""
+          POSTGRES_USER: "user"
+          POSTGRES_PASSWORD: "password"
+          POSTGRES_HOST: "localhost"
+          POSTGRES_PORT: "5432"
+          POSTGRES_DB: "aegra"
+        run: |
+          set -euo pipefail
+          FILES=(
+            libs/aegra-api/src/aegra_api/settings.py
+            libs/aegra-api/src/aegra_api/core/redis_manager.py
+            libs/aegra-api/src/aegra_api/services/redis_broker.py
+            libs/aegra-api/src/aegra_api/main.py
+            libs/aegra-api/tests/unit/test_settings.py
+            libs/aegra-api/tests/unit/test_core/test_redis_manager.py
+            libs/aegra-api/tests/unit/test_services/test_redis_broker.py
+            libs/aegra-api/tests/unit/test_main.py
+          )
+          {
+            echo "=================================================================="
+            echo "Aegra Redis/Valkey Cluster Verification Report (aegra/aegra#852)"
+            echo "Python   : $(uv run python --version)"
+            echo "redis-py : $(uv run python -c 'import redis; print(redis.__version__)')"
+            echo "=================================================================="
+            echo
+            echo ">>> [1/5] ruff format --check"
+            uv run ruff format --check "${FILES[@]}"
+            echo
+            echo ">>> [2/5] ruff check"
+            uv run ruff check "${FILES[@]}"
+            echo
+            echo ">>> [3/5] ty check"
+            uv run ty check \
+              libs/aegra-api/src/aegra_api/settings.py \
+              libs/aegra-api/src/aegra_api/core/redis_manager.py \
+              libs/aegra-api/src/aegra_api/services/redis_broker.py
+            echo
+            echo ">>> [4/5] bandit security check"
+            uv run bandit -c pyproject.toml -r \
+              libs/aegra-api/src/aegra_api/settings.py \
+              libs/aegra-api/src/aegra_api/core/redis_manager.py \
+              libs/aegra-api/src/aegra_api/services/redis_broker.py \
+              libs/aegra-api/src/aegra_api/main.py
+            echo
+            echo ">>> [5/5] pytest -vv -rA --durations=15 (with line coverage)"
+            uv run --package aegra-api pytest -vv -rA --durations=15 \
+              --cov=aegra_api.settings \
+              --cov=aegra_api.core.redis_manager \
+              --cov=aegra_api.services.redis_broker \
+              --cov-report=term-missing \
+              libs/aegra-api/tests/unit/test_settings.py \
+              libs/aegra-api/tests/unit/test_core/test_redis_manager.py \
+              libs/aegra-api/tests/unit/test_services/test_redis_broker.py \
+              libs/aegra-api/tests/unit/test_services/test_redis_broker_connection_release.py \
+              libs/aegra-api/tests/unit/test_main.py
+          } 2>&1 | tee unit-test-report.log
+
+      - name: Publish unit test summary
+        if: always()
+        run: |
+          {
+            echo "## Redis/Valkey Cluster Unit Verification"
+            echo ""
+            echo '```text'
+            tail -n 35 unit-test-report.log || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload verbose unit test log artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: redis-cluster-unit-report
+          path: unit-test-report.log
+
+  valkey-cluster-live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        run: uv python install 3.12
+
+      - name: Install workspace dependencies
+        run: uv sync --all-packages
+
+      - name: Start 3-shard Valkey 9.0 Cluster (cluster-enabled yes)
+        run: |
+          set -euo pipefail
+          for port in 7001 7002 7003; do
+            docker run -d --name "valkey-$port" --network host valkey/valkey:9.0-alpine \
+              valkey-server \
+                --port "$port" \
+                --cluster-enabled yes \
+                --cluster-config-file "/tmp/nodes-$port.conf" \
+                --cluster-node-timeout 5000 \
+                --cluster-announce-ip 127.0.0.1 \
+                --appendonly no \
+                --save ""
+          done
+          for port in 7001 7002 7003; do
+            until docker exec "valkey-$port" valkey-cli -h 127.0.0.1 -p "$port" ping | grep -q PONG; do
+              sleep 0.5
+            done
+          done
+          docker exec valkey-7001 valkey-cli --cluster create \
+            127.0.0.1:7001 127.0.0.1:7002 127.0.0.1:7003 \
+            --cluster-replicas 0 --cluster-yes
+          for i in $(seq 1 30); do
+            if docker exec valkey-7001 valkey-cli -p 7001 cluster info | grep -q "cluster_state:ok"; then
+              echo "Valkey 9.0 Cluster is healthy!"
+              break
+            fi
+            sleep 1
+          done
+          docker exec valkey-7001 valkey-cli -p 7001 cluster info
+          docker exec valkey-7001 valkey-cli -p 7001 cluster nodes
+
+      - name: Reproduce CROSSSLOT and verify Aegra redis+cluster:// end-to-end
+        env:
+          AEGRA_CONFIG: ""
+          POSTGRES_USER: "user"
+          POSTGRES_PASSWORD: "password"
+          POSTGRES_HOST: "localhost"
+          POSTGRES_PORT: "5432"
+          POSTGRES_DB: "aegra"
+        run: |
+          uv run --package aegra-api python - <<'PY' 2>&1 | tee valkey-cluster-live.log
+          import asyncio
+          import uuid
+          import redis.asyncio as aioredis
+          from redis.asyncio.cluster import ClusterNode, RedisCluster
+          from redis.exceptions import MovedError, RedisClusterException, ResponseError
+          from aegra_api.core.redis_manager import redis_manager
+          from aegra_api.services.redis_broker import RedisBrokerManager
+          from aegra_api.settings import settings
+
+          def crc16_slot(key: str) -> int:
+              crc = 0
+              for byte in key.encode("utf-8"):
+                  crc ^= byte << 8
+                  for _ in range(8):
+                      crc = ((crc << 1) ^ 0x1021) & 0xFFFF if (crc & 0x8000) else (crc << 1) & 0xFFFF
+              return crc % 16384
+
+          async def main() -> None:
+              run_id = str(uuid.uuid4())
+              cache_key = f"aegra:run:cache:{run_id}"
+              counter_key = f"aegra:run:counter:{run_id}"
+              print(f"[Phase 1] cache_key={cache_key} (slot {crc16_slot(cache_key)})")
+              print(f"[Phase 1] counter_key={counter_key} (slot {crc16_slot(counter_key)})")
+
+              # Phase 1a: Non-cluster aioredis.Redis fails with MOVED against a 3-shard cluster
+              moved_seen = False
+              for port in (7001, 7002, 7003):
+                  direct = aioredis.Redis(host="127.0.0.1", port=port, decode_responses=True)
+                  try:
+                      await direct.rpush(cache_key, "probe")
+                  except MovedError as exc:
+                      print(f"[Phase 1a] REPRODUCED Blocker 1 (non-cluster client on :{port}): MovedError: {exc}")
+                      moved_seen = True
+                      break
+                  finally:
+                      await direct.aclose()
+              assert moved_seen, "Expected MovedError on at least one non-owner shard"
+
+              # Phase 1b: MULTI/EXEC transaction across cache_key + counter_key fails with CROSSSLOT
+              raw_cluster = RedisCluster(
+                  startup_nodes=[ClusterNode("127.0.0.1", 7001)],
+                  decode_responses=True,
+              )
+              try:
+                  await raw_cluster.initialize()
+                  try:
+                      pipe = raw_cluster.pipeline(transaction=True)
+                      pipe.rpush(cache_key, '{"event_id":"1","payload":["values",{"ok":true}]}')
+                      pipe.incr(counter_key)
+                      await pipe.execute()
+                      raise AssertionError("Expected CROSSSLOT / RedisClusterException for transaction=True")
+                  except (ResponseError, RedisClusterException) as exc:
+                      print(f"[Phase 1b] REPRODUCED Blocker 2 (MULTI/EXEC across cache+counter): {type(exc).__name__}: {exc}")
+              finally:
+                  await raw_cluster.aclose()
+
+              # Phase 2: Verify Aegra redis+cluster:// end-to-end
+              settings.redis.REDIS_BROKER_ENABLED = True
+              settings.redis.REDIS_URL = "redis+cluster://127.0.0.1:7001,127.0.0.1:7002,127.0.0.1:7003/0"
+              await redis_manager.initialize()
+              try:
+                  client = redis_manager.get_client()
+                  blocking = redis_manager.get_blocking_client()
+
+                  queue_key = f"aegra:jobs:ci:{run_id}"
+                  await client.rpush(queue_key, run_id)
+                  popped = await blocking.blpop([queue_key], timeout=2)
+                  assert popped == (queue_key, run_id), f"unexpected BLPOP result: {popped!r}"
+                  print(f"[Phase 2] PASS job queue RPUSH/BLPOP -> {popped}")
+
+                  mgr = RedisBrokerManager()
+                  broker = mgr.get_or_create_broker(run_id)
+                  received = []
+
+                  async def consumer() -> None:
+                      async for event_id, payload in broker.aiter():
+                          received.append((event_id, payload))
+
+                  task = asyncio.create_task(consumer())
+                  await asyncio.sleep(0.2)
+                  await broker.put(f"{run_id}_event_1", ("values", {"step": 1}))
+                  await broker.put(f"{run_id}_event_2", ("end", {"status": "success"}))
+                  await asyncio.wait_for(task, timeout=5.0)
+                  assert len(received) == 2, f"expected 2 live events, got {received!r}"
+                  print(f"[Phase 2] PASS live SSE pub/sub -> {received}")
+
+                  replayed = await broker.replay(None)
+                  assert len(replayed) == 2, f"expected 2 replayed events, got {replayed!r}"
+                  seq = await mgr.get_event_sequence(run_id)
+                  assert seq == 2, f"expected counter=2, got {seq}"
+                  next_id = await mgr.allocate_event_id(run_id)
+                  assert next_id.endswith("_event_3"), f"unexpected allocated event_id: {next_id}"
+                  print(f"[Phase 2] PASS replay ({len(replayed)} events) + counter ({seq}) + allocate_event_id ({next_id})")
+
+                  # Verify cross-shard cancel pub/sub delivery
+                  cancelled = asyncio.Event()
+                  orig_exec = mgr._execute_cancel
+
+                  async def capture_cancel(rid: str, *, emit_end_event: bool = True) -> None:
+                      if rid == run_id:
+                          cancelled.set()
+                      await orig_exec(rid, emit_end_event=emit_end_event)
+
+                  mgr._execute_cancel = capture_cancel  # type: ignore[method-assign]
+                  await mgr.start()
+                  try:
+                      await asyncio.sleep(0.2)
+                      await mgr.request_cancel(run_id)
+                      await asyncio.wait_for(cancelled.wait(), timeout=5.0)
+                      print(f"[Phase 2] PASS cancel pub/sub broadcast & listener -> run_id={run_id}")
+                  finally:
+                      await mgr.stop()
+              finally:
+                  await redis_manager.close()
+                  print("[Phase 2] PASS clean shutdown via redis_manager.close()")
+
+          asyncio.run(main())
+          PY
+
+      - name: Publish live Valkey Cluster summary
+        if: always()
+        run: |
+          {
+            echo "## Live 3-Shard Valkey 9.0 Cluster Verification"
+            echo ""
+            echo '```text'
+            cat valkey-cluster-live.log || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload live Valkey Cluster log artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: valkey-cluster-live-report
+          path: valkey-cluster-live.log
+
+      - name: Tear down Valkey Cluster
+        if: always()
+        run: docker rm -f valkey-7001 valkey-7002 valkey-7003 || true
