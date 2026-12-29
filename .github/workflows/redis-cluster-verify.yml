@@ -302,3 +302,411 @@ jobs:
       - name: Tear down Valkey Cluster
         if: always()
         run: docker rm -f valkey-7001 valkey-7002 valkey-7003 || true
+
+  valkey-cluster-e2e-full:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: user
+          POSTGRES_PASSWORD: password
+          POSTGRES_DB: aegra
+        ports:
+          - 55432:5432
+        options: >-
+          --health-cmd="pg_isready -U user -d aegra"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        run: uv python install 3.12
+
+      - name: Install workspace dependencies
+        run: uv sync --all-packages
+
+      - name: Start 3-shard Valkey 9.0 Cluster (cluster-enabled yes)
+        run: |
+          set -euo pipefail
+          for port in 7001 7002 7003; do
+            docker run -d --name "valkey-$port" --network host valkey/valkey:9.0-alpine \
+              valkey-server \
+                --port "$port" \
+                --cluster-enabled yes \
+                --cluster-config-file "/tmp/nodes-$port.conf" \
+                --cluster-node-timeout 5000 \
+                --cluster-announce-ip 127.0.0.1 \
+                --appendonly no \
+                --save ""
+          done
+          for port in 7001 7002 7003; do
+            until docker exec "valkey-$port" valkey-cli -h 127.0.0.1 -p "$port" ping | grep -q PONG; do
+              sleep 0.5
+            done
+          done
+          docker exec valkey-7001 valkey-cli --cluster create \
+            127.0.0.1:7001 127.0.0.1:7002 127.0.0.1:7003 \
+            --cluster-replicas 0 --cluster-yes
+          for i in $(seq 1 30); do
+            if docker exec valkey-7001 valkey-cli -p 7001 cluster info | grep -q "cluster_state:ok"; then
+              echo "Valkey 9.0 Cluster is healthy!"
+              break
+            fi
+            sleep 1
+          done
+
+      - name: Run full multi-instance Aegra E2E (Postgres 18 + Valkey 9.0 Cluster + mock LangGraph)
+        run: |
+          set -euo pipefail
+          WORKDIR="$(mktemp -d)"
+          mkdir -p "$WORKDIR/logs"
+
+          cat > "$WORKDIR/mock_graph.py" <<'PY'
+          from __future__ import annotations
+
+          import asyncio
+          from typing import Annotated, TypedDict
+
+          from langchain_core.messages import AIMessage, BaseMessage
+          from langgraph.graph import END, START, StateGraph
+          from langgraph.graph.message import add_messages
+
+
+          class ChatState(TypedDict):
+              messages: Annotated[list[BaseMessage], add_messages]
+              turns: int
+
+
+          async def echo_node(state: ChatState) -> dict[str, object]:
+              turns = int(state.get("turns", 0)) + 1
+              last_text = ""
+              if state.get("messages"):
+                  last = state["messages"][-1]
+                  last_text = str(getattr(last, "content", last))
+              reply = AIMessage(content=f"echo[turn={turns}]: {last_text}")
+              return {"messages": [reply], "turns": turns}
+
+
+          async def slow_node(state: ChatState) -> dict[str, object]:
+              for _ in range(120):
+                  await asyncio.sleep(0.25)
+              return {
+                  "messages": [AIMessage(content="slow-finished")],
+                  "turns": int(state.get("turns", 0)) + 1,
+              }
+
+
+          chat_builder = StateGraph(ChatState)
+          chat_builder.add_node("echo", echo_node)
+          chat_builder.add_edge(START, "echo")
+          chat_builder.add_edge("echo", END)
+          chat = chat_builder.compile()
+
+          slow_builder = StateGraph(ChatState)
+          slow_builder.add_node("slow", slow_node)
+          slow_builder.add_edge(START, "slow")
+          slow_builder.add_edge("slow", END)
+          slow = slow_builder.compile()
+          PY
+
+          cat > "$WORKDIR/aegra.cluster-e2e.json" <<'JSON'
+          {
+            "name": "redis-cluster-e2e",
+            "graphs": {
+              "chat": "./mock_graph.py:chat",
+              "slow": "./mock_graph.py:slow"
+            }
+          }
+          JSON
+
+          cat > "$WORKDIR/verify_full_e2e.py" <<'PY'
+          from __future__ import annotations
+
+          import asyncio
+          import json
+          import os
+          import signal
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          import httpx
+          import psycopg
+
+
+          async def wait_health(url: str, timeout: float = 45.0) -> None:
+              deadline = asyncio.get_running_loop().time() + timeout
+              async with httpx.AsyncClient(timeout=2.0) as client:
+                  while asyncio.get_running_loop().time() < deadline:
+                      try:
+                          r = await client.get(f"{url}/health")
+                          if r.status_code == 200:
+                              return
+                      except httpx.HTTPError:
+                          pass
+                      await asyncio.sleep(0.5)
+              raise RuntimeError(f"Server at {url} did not become healthy within {timeout}s")
+
+
+          async def stream_sse(
+              client: httpx.AsyncClient,
+              method: str,
+              url: str,
+              *,
+              json_body: dict[str, object] | None = None,
+              headers: dict[str, str] | None = None,
+          ) -> list[dict[str, str]]:
+              events: list[dict[str, str]] = []
+              current: dict[str, str] = {}
+              async with client.stream(method, url, json=json_body, headers=headers) as resp:
+                  resp.raise_for_status()
+                  async for line in resp.aiter_lines():
+                      if not line:
+                          if current:
+                              events.append(current)
+                              current = {}
+                          continue
+                      if line.startswith(":"):
+                          continue
+                      key, _, val = line.partition(":")
+                      val = val.lstrip(" ")
+                      if key in current:
+                          current[key] += "\n" + val
+                      else:
+                          current[key] = val
+                  if current:
+                      events.append(current)
+              return events
+
+
+          async def run_e2e(url_a: str, url_b: str) -> None:
+              async with httpx.AsyncClient(timeout=30.0) as client:
+                  r = await client.post(f"{url_a}/threads", json={})
+                  r.raise_for_status()
+                  thread_id = r.json()["thread_id"]
+                  print(f"[E2E 1] Created thread on Instance A: thread_id={thread_id}")
+
+                  events_t1 = await stream_sse(
+                      client,
+                      "POST",
+                      f"{url_a}/threads/{thread_id}/runs/stream",
+                      json_body={
+                          "assistant_id": "chat",
+                          "input": {"messages": [{"role": "user", "content": "hello turn 1"}]},
+                          "stream_mode": ["values", "updates"],
+                      },
+                  )
+                  run_id_t1 = ""
+                  event_ids_t1: list[str] = []
+                  for ev in events_t1:
+                      if ev.get("id"):
+                          event_ids_t1.append(ev["id"])
+                      if ev.get("event") == "metadata" and ev.get("data"):
+                          meta = json.loads(ev["data"])
+                          run_id_t1 = meta.get("run_id", run_id_t1)
+                  assert run_id_t1, f"No run_id in Turn 1 SSE metadata: {events_t1}"
+                  assert any("echo[turn=1]: hello turn 1" in ev.get("data", "") for ev in events_t1), (
+                      f"Missing Turn 1 mock inference output in SSE: {events_t1}"
+                  )
+                  print(
+                      f"[E2E 2] PASS Turn 1 live SSE on Instance A: run_id={run_id_t1}, "
+                      f"events={len(events_t1)}, event_ids={len(event_ids_t1)}"
+                  )
+
+                  r_state = await client.get(f"{url_b}/threads/{thread_id}/state")
+                  r_state.raise_for_status()
+                  state_b = r_state.json()
+                  assert state_b["values"]["turns"] == 1, f"Expected turns=1 on Instance B, got {state_b}"
+                  assert len(state_b["values"]["messages"]) == 2, f"Expected 2 messages, got {state_b}"
+                  print(
+                      f"[E2E 3] PASS Postgres checkpoint read from Instance B: "
+                      f"turns={state_b['values']['turns']}, messages={len(state_b['values']['messages'])}"
+                  )
+
+                  events_t2 = await stream_sse(
+                      client,
+                      "POST",
+                      f"{url_b}/threads/{thread_id}/runs/stream",
+                      json_body={
+                          "assistant_id": "chat",
+                          "input": {"messages": [{"role": "user", "content": "hello turn 2"}]},
+                          "stream_mode": ["values"],
+                      },
+                  )
+                  assert any("echo[turn=2]: hello turn 2" in ev.get("data", "") for ev in events_t2), (
+                      f"Missing Turn 2 continuation output: {events_t2}"
+                  )
+                  r_hist = await client.get(f"{url_a}/threads/{thread_id}/history")
+                  r_hist.raise_for_status()
+                  history = r_hist.json()
+                  assert len(history) >= 2, f"Expected >=2 checkpoints in Postgres history, got {len(history)}"
+                  print(
+                      f"[E2E 4] PASS Turn 2 on Instance B + Postgres history on Instance A: "
+                      f"checkpoints={len(history)}, latest_turns={history[0]['values']['turns']}"
+                  )
+
+                  assert len(event_ids_t1) >= 2, f"Need >=2 event IDs for replay test, got {event_ids_t1}"
+                  replayed = await stream_sse(
+                      client,
+                      "GET",
+                      f"{url_b}/threads/{thread_id}/runs/{run_id_t1}/stream",
+                      headers={"Last-Event-ID": event_ids_t1[0]},
+                  )
+                  assert len(replayed) >= 1, f"Expected replayed events after {event_ids_t1[0]}, got {replayed}"
+                  print(
+                      f"[E2E 5] PASS cross-instance SSE replay (Instance A -> Valkey Cluster -> Instance B): "
+                      f"Last-Event-ID={event_ids_t1[0]}, replayed={len(replayed)} events"
+                  )
+
+                  r_slow = await client.post(
+                      f"{url_a}/threads/{thread_id}/runs",
+                      json={"assistant_id": "slow", "input": {"messages": [{"role": "user", "content": "wait"}]}},
+                  )
+                  r_slow.raise_for_status()
+                  slow_run_id = r_slow.json()["run_id"]
+
+                  for _ in range(20):
+                      r_get = await client.get(f"{url_a}/threads/{thread_id}/runs/{slow_run_id}")
+                      r_get.raise_for_status()
+                      if r_get.json()["status"] == "running":
+                          break
+                      await asyncio.sleep(0.2)
+
+                  r_cancel = await client.post(f"{url_b}/threads/{thread_id}/runs/{slow_run_id}/cancel?wait=1")
+                  r_cancel.raise_for_status()
+                  final_status = None
+                  for _ in range(25):
+                      r_get = await client.get(f"{url_a}/threads/{thread_id}/runs/{slow_run_id}")
+                      r_get.raise_for_status()
+                      final_status = r_get.json()["status"]
+                      if final_status in ("interrupted", "cancelled", "error"):
+                          break
+                      await asyncio.sleep(0.2)
+                  assert final_status in ("interrupted", "cancelled"), f"Expected cancelled/interrupted, got {final_status}"
+                  print(
+                      f"[E2E 6] PASS cross-instance cancel (started on A, cancelled via B): "
+                      f"run_id={slow_run_id}, final_status={final_status}"
+                  )
+
+
+          async def main() -> None:
+              workdir = Path(sys.argv[1]).resolve()
+              api_dir = Path(os.environ["GITHUB_WORKSPACE"]) / "libs" / "aegra-api"
+              config_path = workdir / "aegra.cluster-e2e.json"
+
+              base_env = os.environ.copy()
+              base_env.update(
+                  {
+                      "AEGRA_CONFIG": str(config_path),
+                      "AUTH_TYPE": "noop",
+                      "POSTGRES_USER": "user",
+                      "POSTGRES_PASSWORD": "password",
+                      "POSTGRES_HOST": "127.0.0.1",
+                      "POSTGRES_PORT": "55432",
+                      "POSTGRES_DB": "aegra",
+                      "REDIS_BROKER_ENABLED": "true",
+                      "REDIS_URL": "redis+cluster://127.0.0.1:7001,127.0.0.1:7002,127.0.0.1:7003/0",
+                      "RUN_MIGRATIONS_ON_STARTUP": "false",
+                      "PYTHONPATH": str(workdir),
+                  }
+              )
+
+              print("[E2E 0] Waiting for PostgreSQL 18 TCP readiness and running alembic upgrade head...")
+              pg_dsn = "postgresql://user:password@127.0.0.1:55432/aegra"
+              for attempt in range(60):
+                  try:
+                      with psycopg.connect(pg_dsn, connect_timeout=2) as conn:
+                          conn.execute("SELECT 1")
+                      break
+                  except psycopg.Error:
+                      if attempt == 59:
+                          raise
+                      await asyncio.sleep(1.0)
+
+              subprocess.run(
+                  [sys.executable, "-m", "alembic", "upgrade", "head"],
+                  cwd=str(api_dir),
+                  env=base_env,
+                  check=True,
+              )
+
+              log_a = (workdir / "logs" / "aegra-instance-a.log").open("w", encoding="utf-8")
+              log_b = (workdir / "logs" / "aegra-instance-b.log").open("w", encoding="utf-8")
+              proc_a = subprocess.Popen(
+                  [sys.executable, "-m", "uvicorn", "aegra_api.main:app", "--host", "127.0.0.1", "--port", "2026"],
+                  cwd=str(workdir),
+                  env={**base_env, "PORT": "2026"},
+                  stdout=log_a,
+                  stderr=subprocess.STDOUT,
+              )
+              proc_b: subprocess.Popen[bytes] | None = None
+              try:
+                  await wait_health("http://127.0.0.1:2026")
+                  proc_b = subprocess.Popen(
+                      [sys.executable, "-m", "uvicorn", "aegra_api.main:app", "--host", "127.0.0.1", "--port", "2027"],
+                      cwd=str(workdir),
+                      env={**base_env, "PORT": "2027"},
+                      stdout=log_b,
+                      stderr=subprocess.STDOUT,
+                  )
+                  await wait_health("http://127.0.0.1:2027")
+                  print("[E2E 0] Both Aegra instances healthy (:2026, :2027) on Valkey 9.0 Cluster + Postgres 18")
+                  await run_e2e("http://127.0.0.1:2026", "http://127.0.0.1:2027")
+              finally:
+                  procs = [p for p in (proc_a, proc_b) if p is not None]
+                  for proc in procs:
+                      proc.send_signal(signal.SIGTERM)
+                  for proc in procs:
+                      try:
+                          proc.wait(timeout=10)
+                      except subprocess.TimeoutExpired:
+                          proc.kill()
+                  log_a.close()
+                  log_b.close()
+
+
+          if __name__ == "__main__":
+              asyncio.run(main())
+          PY
+
+          set +e
+          uv run --package aegra-api python "$WORKDIR/verify_full_e2e.py" "$WORKDIR" 2>&1 | tee valkey-cluster-e2e-full.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          cp "$WORKDIR/logs/aegra-instance-a.log" aegra-instance-a.log || true
+          cp "$WORKDIR/logs/aegra-instance-b.log" aegra-instance-b.log || true
+          exit "$rc"
+
+      - name: Publish full E2E summary
+        if: always()
+        run: |
+          {
+            echo "## Full Multi-Instance Aegra E2E (Postgres 18 + Valkey 9.0 Cluster)"
+            echo ""
+            echo '```text'
+            cat valkey-cluster-e2e-full.log || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload full E2E and server log artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: valkey-cluster-e2e-full-report
+          path: |
+            valkey-cluster-e2e-full.log
+            aegra-instance-a.log
+            aegra-instance-b.log
+
+      - name: Tear down Valkey Cluster
+        if: always()
+        run: docker rm -f valkey-7001 valkey-7002 valkey-7003 || true
